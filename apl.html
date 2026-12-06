@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gesture Effects - Hujan Petir, Hujan Cinta & Laser</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;background:#090d18;color:#fff;font-family:system-ui,Arial,sans-serif;display:grid;place-items:center;min-height:100vh;padding:18px}
+  .app{width:min(960px,100%)}
+  h1{font-size:clamp(22px,4vw,32px);margin:0 0 6px}
+  p{color:#c5cce0;margin:0 0 14px;line-height:1.5}
+  .stage{position:relative;background:#000;border-radius:18px;overflow:hidden;aspect-ratio:3/4;max-height:72vh;width:100%;border:1px solid #34405c;margin-inline:auto}
+  video{display:none}
+  canvas{width:100%;height:100%;display:block;object-fit:contain;transform:scaleX(-1)}
+  .controls{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+  button{border:0;border-radius:12px;padding:12px 16px;background:#293653;color:#fff;font-weight:700;font-size:15px}
+  button.primary{background:#5b55e7}
+  button:disabled{opacity:.5}
+  #status{margin-top:10px;font-size:14px;color:#aeb9d5}
+  .note{font-size:12px;color:#8f9ab5;margin-top:10px}
+</style>
+</head>
+<body>
+<main class="app">
+  <h1>✨ Gesture Effects</h1>
+  <p>👎👎 menyalakan hujan petir, 🫶 menyalakan hujan cinta, dan 🤟 menyalakan laser di belakang tubuh. Laser bertahan 6 detik setelah gestur hilang.</p>
+  <div class="stage"><video id="video" playsinline></video><canvas id="view" width="1280" height="720"></canvas></div>
+  <div class="controls">
+    <button class="primary" id="start">Mulai kamera</button>
+    <button id="stop" disabled>Matikan kamera</button>
+  </div>
+  <div id="status">Tekan “Mulai kamera”, lalu izinkan akses kamera.</div>
+  <div class="note">Paling baik dibuka melalui HTTPS atau localhost. Deteksi gestur dan pemisahan tubuh memerlukan koneksi internet untuk memuat library MediaPipe.</div>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation/selfie_segmentation.js"></script>
+<script>
+const video=document.getElementById('video');
+const canvas=document.getElementById('view');
+const ctx=canvas.getContext('2d');
+const statusEl=document.getElementById('status');
+const startBtn=document.getElementById('start');
+const stopBtn=document.getElementById('stop');
+
+let stream=null, running=false, hands=null, segmenter=null;
+let handResults=null, lastLaserTime=0, laserPoint=null, rafBusy=false;
+let hearts=[], rain=[], lastFrame=0, stormActive=false, lastLightning=0, lightningUntil=0;
+
+function dist(a,b){return Math.hypot(a.x-b.x,a.y-b.y)}
+function fingerUp(lm, tip, pip){return lm[tip].y < lm[pip].y}
+function isRockSign(lm){
+  // 🤟 approximation: index + pinky extended, middle + ring folded.
+  const index=fingerUp(lm,8,6), middle=fingerUp(lm,12,10);
+  const ring=fingerUp(lm,16,14), pinky=fingerUp(lm,20,18);
+  return index && !middle && !ring && pinky;
+}
+function isThumbsDown(lm){
+  const thumbDown=lm[4].y>lm[3].y;
+  const fingersFolded=[8,12,16,20].every((tip,i)=>lm[tip].y>lm[[6,10,14,18][i]].y);
+  return thumbDown && fingersFolded;
+}
+function addHeart(){
+  hearts.push({x:Math.random()*canvas.width,y:-30,v:2+Math.random()*3,s:14+Math.random()*22,rot:(Math.random()-.5)*.5,life:1});
+}
+function drawHeart(c,x,y,size,rot=0){
+  c.save();c.translate(x,y);c.rotate(rot);c.font=`${size}px system-ui`;c.textAlign='center';c.textBaseline='middle';c.fillText('💗',0,0);c.restore();
+}
+function drawLaserLayer(c,w,h,now){
+  if(!laserPoint || now-lastLaserTime>6000) return;
+  const age=now-lastLaserTime, fade=Math.min(1,(6000-age)/900);
+  const x=laserPoint.x*w, y=laserPoint.y*h;
+  c.save();c.globalAlpha=Math.max(0,fade);
+  c.shadowBlur=28;c.shadowColor='#ff1b38';c.strokeStyle='#ff2348';c.lineWidth=9;
+  c.beginPath();c.moveTo(x,y);c.lineTo(Math.min(w,x+350),Math.max(0,y-190));c.stroke();
+  c.shadowBlur=12;c.strokeStyle='#fff3a6';c.lineWidth=3;
+  c.beginPath();c.moveTo(x,y);c.lineTo(Math.min(w,x+350),Math.max(0,y-190));c.stroke();
+  c.restore();
+}
+function drawHearts(now){
+  if(handResults?.multiHandLandmarks?.length>=2 && !stormActive && now-lastFrame>120){
+    addHeart();lastFrame=now;
+  }
+  for(const h of hearts){h.y+=h.v;h.x+=Math.sin(h.y/35)*.7;drawHeart(ctx,h.x,h.y,h.s,h.rot);}
+  hearts=hearts.filter(h=>h.y<canvas.height+40);
+}
+function findGestures(results){
+  const list=results?.multiHandLandmarks||[];
+  let laser=false, point=null;
+  for(const lm of list){
+    if(isRockSign(lm)){laser=true;point=lm[8];}
+  }
+  stormActive=list.length>=2 && list.every(isThumbsDown);
+  if(laser && point){
+    lastLaserTime=performance.now();
+    laserPoint={x:point.x,y:point.y};
+  }
+}
+function drawStorm(c,w,h,now){
+  if(!stormActive) return;
+  c.save();
+  // Rain streaks
+  if(rain.length<180) for(let i=rain.length;i<180;i++) rain.push({x:Math.random()*w,y:Math.random()*h,v:12+Math.random()*10,len:12+Math.random()*18});
+  c.strokeStyle='rgba(170,205,255,.78)';c.lineWidth=2;
+  for(const r of rain){r.y+=r.v;r.x-=2;if(r.y>h){r.y=-20;r.x=Math.random()*w;}c.beginPath();c.moveTo(r.x,r.y);c.lineTo(r.x-5,r.y+r.len);c.stroke();}
+  // Random lightning flash and jagged bolt, behind the person.
+  if(now>lastLightning && Math.random()<.035){lastLightning=now+500+Math.random()*900;lightningUntil=now+130;}
+  if(now<lightningUntil){
+    c.fillStyle='rgba(190,215,255,.16)';c.fillRect(0,0,w,h);
+    const sx=w*(.25+Math.random()*.5), sy=0;let x=sx,y=sy;
+    c.shadowBlur=24;c.shadowColor='#d9edff';c.strokeStyle='#e8f5ff';c.lineWidth=6;c.beginPath();c.moveTo(x,y);
+    while(y<h*.62){x+=(Math.random()-.5)*90;y+=35+Math.random()*55;c.lineTo(x,y);}
+    c.stroke();c.shadowBlur=0;
+  }
+  c.restore();
+}
+async function initModels(){
+  hands=new Hands({locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`});
+  hands.setOptions({maxNumHands:2,modelComplexity:1,minDetectionConfidence:.65,minTrackingConfidence:.6});
+  hands.onResults(r=>{handResults=r;findGestures(r);});
+  segmenter=new SelfieSegmentation({locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation/${f}`});
+  segmenter.setOptions({modelSelection:1});
+  segmenter.onResults(drawFrame);
+}
+function drawFrame(results){
+  const w=canvas.width,h=canvas.height,now=performance.now();
+  // Camera background first.
+  ctx.save();ctx.clearRect(0,0,w,h);ctx.drawImage(video,0,0,w,h);
+  // Laser is drawn over the background, then the segmented person is restored on top.
+  const laserCanvas=document.createElement('canvas');laserCanvas.width=w;laserCanvas.height=h;
+  const lc=laserCanvas.getContext('2d');drawStorm(lc,w,h,now);drawLaserLayer(lc,w,h,now);
+  ctx.drawImage(laserCanvas,0,0);
+  const personCanvas=document.createElement('canvas');personCanvas.width=w;personCanvas.height=h;
+  const pc=personCanvas.getContext('2d');pc.drawImage(video,0,0,w,h);
+  pc.globalCompositeOperation='destination-in';pc.drawImage(results.segmentationMask,0,0,w,h);
+  pc.globalCompositeOperation='source-over';ctx.drawImage(personCanvas,0,0);
+  ctx.restore();
+  // Hearts float in front of the subject.
+  drawHearts(now);
+  if(stormActive) statusEl.textContent='👎👎 Hujan petir aktif: hujan dan kilat menyambar.';
+  else if(now-lastLaserTime<6000) statusEl.textContent='🤟 Laser aktif di belakang tubuh — bertahan hingga 6 detik setelah gestur hilang.';
+  else if(handResults?.multiHandLandmarks?.length>=2) statusEl.textContent='🫶 Hujan cinta aktif.';
+  else statusEl.textContent='Gestur: 👎👎 hujan petir • 🫶 hujan cinta • 🤟 laser.';
+}
+async function loop(){
+  if(!running || rafBusy)return;
+  rafBusy=true;
+  try{
+    await hands.send({image:video});
+    await segmenter.send({image:video});
+  }catch(e){statusEl.textContent='Pemrosesan kamera bermasalah: '+e.message;}
+  rafBusy=false;
+  if(running) requestAnimationFrame(loop);
+}
+startBtn.onclick=async()=>{
+  try{
+    startBtn.disabled=true;
+    statusEl.textContent='Memuat model dan meminta izin kamera…';
+    await initModels();
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user'},audio:false});
+    video.srcObject=stream;await video.play();
+    // Match the canvas to the camera's real aspect ratio so the image and face are not stretched.
+    const vw=video.videoWidth||720, vh=video.videoHeight||1280;
+    canvas.width=vw; canvas.height=vh;
+    document.querySelector('.stage').style.aspectRatio=`${vw} / ${vh}`;
+    running=true;stopBtn.disabled=false;
+    statusEl.textContent='Kamera aktif. Coba gestur tangan.';
+    requestAnimationFrame(loop);
+  }catch(e){
+    startBtn.disabled=false;
+    statusEl.textContent='Tidak bisa memulai kamera: '+e.message+' — pastikan izin kamera diberikan dan halaman dibuka lewat HTTPS/localhost.';
+  }
+};
+stopBtn.onclick=()=>{
+  running=false;rafBusy=false;
+  if(stream)stream.getTracks().forEach(t=>t.stop());
+  stream=null;video.srcObject=null;stopBtn.disabled=true;startBtn.disabled=false;
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  statusEl.textContent='Kamera dimatikan.';
+};
+</script>
+</body>
+</html>
